@@ -18,7 +18,7 @@
 </head>
 <body>
 <button id="conn">Подключиться к дорожке</button>
-<div id="speed">0.0</div><div>км/ч</div>
+<div id="speed">0.0</div><div>задано, км/ч</div>
 <div class="row"><button id="minus">− 0.5</button><button id="plus">+ 0.5</button></div>
 <div class="row"><button id="go">Старт</button></div>
 <div class="row"><button id="stop">СТОП</button></div>
@@ -26,23 +26,45 @@
 <script>
 const MIN = 3.0, MAX = 6.0, STEP = 0.5; // shortcut: ограничение скорости, меняй MAX осознанно
 // полные UUID-строки: Bluefy надёжнее понимает их, чем короткие числа
-const FTMS = '00001826-0000-1000-8000-00805f9b34fb', CP = '00002ad9-0000-1000-8000-00805f9b34fb';
+const U = n => '0000' + n + '-0000-1000-8000-00805f9b34fb';
+const FTMS = U('1826'), CP = U('2ad9'), DATA = U('2acd'), STATUS = U('2ada');
 const why = e => (e && (e.message || e.name)) || String(e);
-let dev = null;
-let cp = null, speed = 3.5, logEl = document.getElementById('log'), shown = document.getElementById('speed');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const hex = v => [...new Uint8Array(v.buffer, v.byteOffset, v.byteLength)].map(b => b.toString(16).padStart(2, '0')).join(' ');
+let dev = null, cp = null, speed = 3.5;
+// run: номер запуска; СТОП и обрыв связи увеличивают его, и незаконченный старт больше ничего не шлёт
+let run = 0, starting = false, active = false;
+const logEl = document.getElementById('log'), shown = document.getElementById('speed');
 const log = t => { logEl.textContent = t + '\n' + logEl.textContent; };
 const show = () => { shown.textContent = speed.toFixed(1); };
 
 async function send(bytes) {
-  if (!cp) return log('нет подключения');
-  try { await cp.writeValueWithoutResponse(new Uint8Array(bytes)); }
-  catch (e) { log('не отправилось: ' + why(e)); }
+  if (!cp) { log('нет подключения'); return false; }
+  try { await cp.writeValueWithoutResponse(new Uint8Array(bytes)); return true; }
+  catch (e) { log('не отправилось: ' + why(e)); return false; }
 }
-const setSpeed = async v => {
+const sendSpeed = () => { const n = Math.round(speed * 100); return send([0x02, n & 255, n >> 8]); };
+// до старта +/− меняют только выбор на экране: лента не должна поехать неожиданно
+const setSpeed = v => {
   speed = Math.min(MAX, Math.max(MIN, Math.round(v * 2) / 2));
   show();
-  await send([0x02, ...new Uint8Array(new Uint16Array([Math.round(speed * 100)]).buffer)]);
+  if (active) return sendSpeed();
 };
+
+// порядок как в рабочем скрипте с Мака: 00, 1,5 с, 07, 3 с, скорость
+async function start() {
+  if (!cp) return log('нет подключения');
+  if (starting || active) return;
+  const my = ++run; starting = true;
+  log('старт, жду отсчёт...');
+  let ok = await send([0x00]);
+  if (ok) { await sleep(1500); ok = my === run && await send([0x07]); }
+  if (ok) { await sleep(3000); ok = my === run && await sendSpeed(); }
+  if (my !== run) return;
+  starting = false; active = ok;
+  log(ok ? 'скорость отправлена' : 'старт не удался');
+}
+function stop() { ++run; starting = active = false; return send([0x08, 0x01]); }
 
 async function connect() {
   if (!navigator.bluetooth) throw new Error('этот браузер не умеет Bluetooth — открой страницу в Bluefy');
@@ -50,33 +72,34 @@ async function connect() {
   dev = await navigator.bluetooth.requestDevice({
     filters: [{ services: [FTMS] }, { namePrefix: 'WELLFIT' }], optionalServices: [FTMS]
   });
+  dev.addEventListener('gattserverdisconnected', () => {
+    ++run; starting = active = false; cp = null;
+    log('связь потеряна — если лента едет, останови родным пультом');
+  });
   log('выбрана: ' + dev.name + ', соединяюсь...');
-  const srv = await dev.gatt.connect();
+  const svc = await (await dev.gatt.connect()).getPrimaryService(FTMS);
   log('соединено, ищу управление...');
-  cp = await (await srv.getPrimaryService(FTMS)).getCharacteristic(CP);
-  await cp.startNotifications();
-  cp.addEventListener('characteristicvaluechanged', e => log('ответ ' + [...new Uint8Array(e.target.value.buffer)].map(b => b.toString(16)).join(' ')));
-  // как в рабочем скрипте с Мака: подписка на данные и статус дорожки
-  const svc = await srv.getPrimaryService(FTMS);
-  const data = await svc.getCharacteristic('00002acd-0000-1000-8000-00805f9b34fb');
-  let last = -1;
-  data.addEventListener('characteristicvaluechanged', e => { const v = e.target.value.getUint16(2, true) / 100; if (v !== last) log('лента: ' + (last = v) + ' км/ч'); });
-  await data.startNotifications();
-  const st = await svc.getCharacteristic('00002ada-0000-1000-8000-00805f9b34fb');
-  st.addEventListener('characteristicvaluechanged', e => log('статус ' + [...new Uint8Array(e.target.value.buffer)].map(b => b.toString(16)).join(' ')));
-  await st.startNotifications();
-  dev.addEventListener('gattserverdisconnected', () => { cp = null; log('связь потеряна'); });
-  await send([0x00]);
+  const sub = async (uuid, fn) => {
+    const c = await svc.getCharacteristic(uuid);
+    c.addEventListener('characteristicvaluechanged', e => fn(e.target.value));
+    await c.startNotifications();
+    return c;
+  };
+  const ctl = await sub(CP, v => log('ответ ' + hex(v)));
+  await sub(STATUS, v => log('статус ' + hex(v)));
+  let last = null;
+  await sub(DATA, v => {
+    // первые 2 байта — флаги; при бите 0 скорости в пакете нет
+    const kmh = v.byteLength >= 4 && !(v.getUint16(0, true) & 1) ? v.getUint16(2, true) / 100 : 'нет';
+    if (kmh !== last) log('лента: ' + (last = kmh) + ' км/ч [' + hex(v) + ']');
+  });
+  cp = ctl;
   log('подключено');
 }
 
 document.getElementById('conn').onclick = () => connect().catch(e => log('ошибка: ' + why(e)));
-// гипотеза: после старта дорожка ждёт ~3 с; с Мака так работало, мгновенную скорость не проверяли
-document.getElementById('go').onclick = async () => {
-  await send([0x00]); await new Promise(r => setTimeout(r, 1500)); await send([0x07]); log('старт, жду отсчёт...');
-  setTimeout(() => setSpeed(speed), 3500);
-};
-document.getElementById('stop').onclick = () => send([0x08, 0x01]);
+document.getElementById('go').onclick = start;
+document.getElementById('stop').onclick = stop;
 document.getElementById('plus').onclick = () => setSpeed(speed + STEP);
 document.getElementById('minus').onclick = () => setSpeed(speed - STEP);
 
@@ -89,6 +112,7 @@ addEventListener('keydown', e => {
 // отпускаем дорожку при закрытии страницы: у неё одно подключение за раз
 addEventListener('pagehide', () => { if (dev && dev.gatt.connected) dev.gatt.disconnect(); });
 show();
+log('версия 3 — сначала «Подключиться»');
 </script>
 </body>
 </html>
