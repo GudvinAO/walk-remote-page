@@ -25,7 +25,10 @@
 <div id="log"></div>
 <script>
 const MIN = 3.0, MAX = 6.0, STEP = 0.5; // shortcut: ограничение скорости, меняй MAX осознанно
-const FTMS = 0x1826, CP = 0x2ad9;
+// полные UUID-строки: Bluefy надёжнее понимает их, чем короткие числа
+const FTMS = '00001826-0000-1000-8000-00805f9b34fb', CP = '00002ad9-0000-1000-8000-00805f9b34fb';
+const why = e => (e && (e.message || e.name)) || String(e);
+let dev = null;
 let cp = null, speed = 3.5, logEl = document.getElementById('log'), shown = document.getElementById('speed');
 const log = t => { logEl.textContent = t + '\n' + logEl.textContent; };
 const show = () => { shown.textContent = speed.toFixed(1); };
@@ -33,7 +36,7 @@ const show = () => { shown.textContent = speed.toFixed(1); };
 async function send(bytes) {
   if (!cp) return log('нет подключения');
   try { await cp.writeValueWithoutResponse(new Uint8Array(bytes)); }
-  catch (e) { log('не отправилось: ' + e.message); }
+  catch (e) { log('не отправилось: ' + why(e)); }
 }
 const setSpeed = async v => {
   speed = Math.min(MAX, Math.max(MIN, Math.round(v * 2) / 2));
@@ -43,10 +46,13 @@ const setSpeed = async v => {
 
 async function connect() {
   if (!navigator.bluetooth) throw new Error('этот браузер не умеет Bluetooth — открой страницу в Bluefy');
-  const dev = await navigator.bluetooth.requestDevice({
-    filters: [{ name: 'WELLFIT TM Linker' }], optionalServices: [FTMS]
+  log('ищу дорожку...');
+  dev = await navigator.bluetooth.requestDevice({
+    filters: [{ services: [FTMS] }, { namePrefix: 'WELLFIT' }], optionalServices: [FTMS]
   });
+  log('выбрана: ' + dev.name + ', соединяюсь...');
   const srv = await dev.gatt.connect();
+  log('соединено, ищу управление...');
   cp = await (await srv.getPrimaryService(FTMS)).getCharacteristic(CP);
   await cp.startNotifications();
   cp.addEventListener('characteristicvaluechanged', e => log('ответ ' + [...new Uint8Array(e.target.value.buffer)].map(b => b.toString(16)).join(' ')));
@@ -55,7 +61,7 @@ async function connect() {
   log('подключено');
 }
 
-document.getElementById('conn').onclick = () => connect().catch(e => log('ошибка: ' + e.message));
+document.getElementById('conn').onclick = () => connect().catch(e => log('ошибка: ' + why(e)));
 // гипотеза: после старта дорожка ждёт ~3 с; с Мака так работало, мгновенную скорость не проверяли
 document.getElementById('go').onclick = async () => {
   await send([0x00]); await send([0x07]); log('старт, жду отсчёт...');
@@ -71,6 +77,8 @@ addEventListener('keydown', e => {
   if (e.key === '+' || e.key === '=' || e.key === 'ArrowUp') setSpeed(speed + STEP);
   if (e.key === '-' || e.key === 'ArrowDown') setSpeed(speed - STEP);
 });
+// отпускаем дорожку при закрытии страницы: у неё одно подключение за раз
+addEventListener('pagehide', () => { if (dev && dev.gatt.connected) dev.gatt.disconnect(); });
 show();
 </script>
 </body>
