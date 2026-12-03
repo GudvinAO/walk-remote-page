@@ -56,6 +56,15 @@ async function connect() {
   cp = await (await srv.getPrimaryService(FTMS)).getCharacteristic(CP);
   await cp.startNotifications();
   cp.addEventListener('characteristicvaluechanged', e => log('ответ ' + [...new Uint8Array(e.target.value.buffer)].map(b => b.toString(16)).join(' ')));
+  // как в рабочем скрипте с Мака: подписка на данные и статус дорожки
+  const svc = await srv.getPrimaryService(FTMS);
+  const data = await svc.getCharacteristic('00002acd-0000-1000-8000-00805f9b34fb');
+  let last = -1;
+  data.addEventListener('characteristicvaluechanged', e => { const v = e.target.value.getUint16(2, true) / 100; if (v !== last) log('лента: ' + (last = v) + ' км/ч'); });
+  await data.startNotifications();
+  const st = await svc.getCharacteristic('00002ada-0000-1000-8000-00805f9b34fb');
+  st.addEventListener('characteristicvaluechanged', e => log('статус ' + [...new Uint8Array(e.target.value.buffer)].map(b => b.toString(16)).join(' ')));
+  await st.startNotifications();
   dev.addEventListener('gattserverdisconnected', () => { cp = null; log('связь потеряна'); });
   await send([0x00]);
   log('подключено');
@@ -64,7 +73,7 @@ async function connect() {
 document.getElementById('conn').onclick = () => connect().catch(e => log('ошибка: ' + why(e)));
 // гипотеза: после старта дорожка ждёт ~3 с; с Мака так работало, мгновенную скорость не проверяли
 document.getElementById('go').onclick = async () => {
-  await send([0x00]); await send([0x07]); log('старт, жду отсчёт...');
+  await send([0x00]); await new Promise(r => setTimeout(r, 1500)); await send([0x07]); log('старт, жду отсчёт...');
   setTimeout(() => setSpeed(speed), 3500);
 };
 document.getElementById('stop').onclick = () => send([0x08, 0x01]);
