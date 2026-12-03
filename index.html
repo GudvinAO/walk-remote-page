@@ -42,6 +42,7 @@ const setSpeed = async v => {
 };
 
 async function connect() {
+  if (!navigator.bluetooth) throw new Error('этот браузер не умеет Bluetooth — открой страницу в Bluefy');
   const dev = await navigator.bluetooth.requestDevice({
     filters: [{ name: 'WELLFIT TM Linker' }], optionalServices: [FTMS]
   });
